@@ -49,6 +49,11 @@ The runtime starts this script once per inference replica. It passes the staged 
 benchmark contract to `Policy.load()`, then calls `act()` through a local socket. Your process never starts
 a simulator or chooses how many evaluators run.
 
+LIBERO, LIBERO-Plus and LIBERO-Pro accept `float32` and `float64` actions and preserve their
+precision through the simulator step. Existing `float32` Policies work unchanged. To return
+`float64`, use roboscope-kit 0.8.0b90 or later in both the CLI and Policy environments; see the
+[LIBERO action contract](https://github.com/MINT-SJTU/RoboScope-Kit/blob/main/packages/roboscope-kit/LIBERO_EVALUATION_PROTOCOL.md#4-libero-action-contract).
+
 ## How evaluation works
 
 An evaluation takes two files:
@@ -89,14 +94,18 @@ python -m roboscope_kit.runtime.benchmark \
 `--checkpoint-source` is an absolute local path, passed to `Policy.load()` unchanged. Prepare the checkpoint
 before starting the evaluation. The runtime validates the Policy process contract before every run.
 `--quick-test` runs a short real evaluation with one Worker and one Server; without it, the run is a full
-scored evaluation. `--self-test` only checks that the manifest's runtime paths exist. Results, progress,
+scored evaluation. `--self-test` runs benchmark-specific runtime checks without loading your Policy;
+some checks create GPU simulator environments. Results, progress,
 and logs are written under `--output-dir`. Use a new or empty directory for each evaluation or self-test.
 A directory containing only `errors.jsonl` can be retried; new errors are appended to preserve earlier
 failures. Pure preflight checks run before any evaluation artifacts are written. Once a run has produced
 other artifacts, choose a new directory: restarting the CLI does not resume it.
 
 The CLI reserves the directory with an exclusively created `.run.lock` and removes it on normal exit,
-handled failure, or interruption. A clean run does not create `errors.jsonl`. After an uncatchable kill
+handled failure, or interruption. Ctrl-C, SIGTERM and SIGHUP (unless already ignored, as under `nohup`)
+stop the Workers, Policy Servers and CUDA MPS daemon before the CLI exits; SIGTERM and SIGHUP exit with
+status 128 plus the signal number. Further SIGTERM and SIGHUP are ignored while they stop, so only SIGKILL
+ends a slow cleanup. A clean run does not create `errors.jsonl`. After an uncatchable kill
 or machine crash, remove a leftover lock only after confirming that its process and children have stopped;
 existing run artifacts still require a new directory. Keep shell `tee` output and scheduler logs outside
 `--output-dir`, since files created before launch also prevent reuse.
@@ -143,6 +152,14 @@ one on total probe steps over probe wall time, recorded as `"throughput_estimato
 `selection.json` metrics. That rate understates a larger `K`, so a step it keeps is a real gain. Probes it
 measures but does not keep are marked `rejected` in `selection.json`.
 
+`diagonal` also watches host memory. Each probe records the peak memory of the CLI's cgroup v2 without
+reclaimable page cache (tmpfs and shared memory count as used), or of the machine when there is no cgroup v2
+memory controller. A probe above 85% of the host limit is rejected. The limit is the smallest `memory.max` or
+`memory.high` of the CLI's cgroup and its ancestors, so a Slurm job or a systemd scope gets its own limit, and
+RAM when none is set. A manifest can set `host_memory_bytes` instead. As for CPU, the marginal memory of a
+Worker between two probes caps how many Workers the next step may add. The 15% left free is a heuristic margin
+for memory that keeps growing after a short probe.
+
 A manifest can set `autotune_replica_memory_backoff: true` (RoboTwin does): when a replica step's `K` would not
 fit in GPU memory, the step tries the largest smaller `K` that fits, in steps of the GPU count and down to the
 current `K`, instead of stopping. A probe at such a `K` that runs out of memory steps down to the next one.
@@ -153,7 +170,7 @@ Renderer memory per Worker can leave room for another replica on each GPU but no
 After an evaluation, the runtime stores the searched `K`/`g` and the mean episode time of each task in a run
 cache (`$XDG_CACHE_HOME/roboscope-kit/run-cache/`, or `ROBOSCOPE_RUN_CACHE_DIR`). The entry is keyed by the
 kit version and benchmark manifest, the benchmark, suite and episode count, the checkpoint files and Policy
-config, the GPU models, the CPU quota and CUDA MPS. The next evaluation with the same key skips the search
+config, the GPU models, the CPU quota, the host memory limit, CUDA MPS and the evaluation mode (`--eval-mode`). The next evaluation with the same key skips the search
 and records `"autotune": {"mode": "cached", ...}`. Every evaluation hands out work items of the longest tasks
 first when the cache, or this evaluation's probes, have measured them; tasks without a measurement go
 first, so no long task starts last. `--run-cache refresh` searches again and replaces the entry, and
@@ -186,6 +203,10 @@ The ranges are written through Nsight Systems' own injection library, so no envi
 package, and without `--profile` nothing is loaded. Capture starts when the Worker's `PolicyClient` resets an
 episode, so benchmarks with their own client, such as RoboTwin, record nothing yet. Tracing slows the run, so
 `manifest.json` records `"profile": true`, and such a run is not a throughput measurement.
+
+Native batched evaluators can wrap their ordinary `reset` and `end_episode` calls
+in `with client.episode_group():` to capture the complete group as one episode.
+`profiling.environment("step")` marks a simulator operation within that capture.
 
 How to read the reports, which benchmarks are covered, and the findings so far are in the
 [profiling notes](https://github.com/MINT-SJTU/RoboScope-Kit/blob/main/packages/roboscope-kit/docs/profiling.md).
@@ -221,6 +242,13 @@ PolicyCapabilities(
 )
 ```
 
+`max_batch_size` caps explicit `act_batch` calls. When a run opts into `--eval-mode fast`,
+a Policy declaring `coalesce_action_requests=True` allows the server to group queued `act`
+requests from distinct episodes up to that cap and return one action chunk per caller.
+Its `act_batch` implementation must support any combination of episodes and tasks in the
+session, including a batch with one observation. The default `--eval-mode strict` serves
+individual `act` requests separately.
+
 The runtime checks each declared representation against the benchmark specification and requires every
 replica to agree on the same action contract before evaluation starts. If you omit
 `action_representations`, the benchmark default is used. The chosen contract and where it came from are
@@ -229,6 +257,47 @@ recorded in the inference metadata.
 RoboTwin accepts a positive observation stride. The default is 1, so every new action chunk gets a fresh
 observation. Randomized lighting, the viewer, video logging, and point-cloud observations always render
 every step, whatever stride you declare.
+
+### Camera image sizes
+
+A Policy may list the camera sizes it accepts as `(height, width)`, most preferred first. The runtime
+renders the first size the benchmark can produce natively and never resamples images; `ANY_SIZE` as the
+last entry accepts the benchmark's own size when none of the others can be rendered:
+
+```python
+PolicyCapabilities(..., image_sizes=[(128, 128)])            # every camera at 128 x 128
+PolicyCapabilities(..., image_sizes=[(224, 224), ANY_SIZE])  # prefer 224 x 224
+PolicyCapabilities(..., image_sizes={"images.wrist": [(128, 160), ANY_SIZE]})  # one camera
+```
+
+Cameras that share one size, such as RoboCasa365's three, take the first size all of them accept, so a
+mapping should name every camera of the group.
+
+Without `image_sizes` every camera keeps the benchmark's size, as before. When no listed size can be
+rendered, the run stops before any Worker starts and names what each side supports. LIBERO and LIBERO-Pro
+render any size from 64 to 1024 pixels per side (up to 480 x 640 with `render_backend: osmesa`), and so
+do every configured MetaWorld camera and CALVIN's static (200 x 200) and gripper (84 x 84) cameras
+(other CALVIN sizes need roboscope-kit 0.8.0b83 or later in the Policy environment);
+RLBench renders each camera at 32 to 768 pixels per side, with its depth and point cloud at the same
+size (other RLBench sizes need roboscope-kit 0.8.0b83 or later in the Policy environment); LIBERO-Plus
+renders the LIBERO wrist sizes and square agent views from 64 x 64 to 256 x 256, the sizes its image
+corruptions support (square agent-view sizes need roboscope-kit 0.8.0b83 or later in the Policy
+environment); the ManiSkill cameras a suite's tasks use render any size from 16 to 512 pixels per side,
+while the Bridge camera keeps 480 x 640 (ManiSkill sizes need roboscope-kit 0.8.0b83 or later in the Policy
+environment); RoboCasa365 renders 64 to 640 pixels per side, one size shared by its three cameras (these
+sizes need roboscope-kit 0.8.0b83 or later in the Policy environment; older ones get 256 x 256 as before);
+RoboDojo's head and wrist cameras render any size from 64 to 2048 pixels per side, keeping each camera's
+horizontal field of view (RoboDojo keeps 480 x 640 on a runtime built before this release until it is rebuilt
+with the new `build-runtime.sh`, and other RoboDojo sizes need roboscope-kit 0.8.0b83 or later in the Policy
+environment); RoboTwin renders its head and wrist cameras at 64 to 1024 pixels per side with the vertical
+field of view of its task config, so the horizontal view follows the aspect ratio (at 224 x 224 the
+horizontal field of view narrows from about 48° to 37°). RoboTwin keeps 240 x 320 with
+`render_mode: central` and on a runtime built before this release until it is rebuilt, and other RoboTwin
+sizes need roboscope-kit 0.8.0b83 or later in the Policy environment; the other benchmarks render their own
+size only. Sizes that differ from the benchmark's own are recorded in
+`policy_io.image_sizes`, and `policy_io.canonical_observations` is then `false`, so such results are not
+mixed with results under the benchmark's protocol. Inside `load()`,
+`context.benchmark` still carries the benchmark's own sizes.
 
 Concurrency (`K`) and replica count (`g`) are not capabilities; the runtime chooses them, or you fix them
 with `--concurrency` and `--replicas` (see [Automatic tuning](#automatic-tuning-kg)).
@@ -272,15 +341,16 @@ dependencies of the PyPI package; the benchmark manifest points the runtime at t
 | RoboTwin | SDK-native adapter and worker calling the pinned RoboTwin launcher | RoboTwin environment and source, deploy policy, checkpoint assets, and validated seed cache |
 | RoboDojo | SDK-native adapter and worker calling the pinned RoboDojo simulator | Isaac Sim environment, RoboDojo source and evaluation assets |
 | RoboCasa GR-1 Tabletop | SDK-native adapter and persistent RoboCasa worker | Pinned RoboCasa GR-1 Tabletop environment, simulator and task source, and dataset assets |
+| RoboCasa365 | SDK-native adapter preserving native five-slot task groups and consecutive-frame history | Pinned RoboCasa 1.0.1, robosuite, MuJoCo, all six asset archives, and a compatible 12-dimensional policy |
 | CALVIN | SDK-native adapter and persistent CALVIN worker | Pinned CALVIN environment, benchmark and config source, dataset, and evaluation-sequence list |
 | MetaWorld | SDK-native adapter and persistent MetaWorld MT50 worker | Pinned MetaWorld/MuJoCo environment, task assets, and the frozen MT50 (seed 42) train-goal artifact |
 | RLBench | SDK-native adapter and persistent CoppeliaSim worker on a private Xvfb display, with a fixed Python hash seed for paired evaluation | CoppeliaSim 4.1, pinned PyRep and the PerAct RLBench fork, and PerAct's released test split |
 | robomimic | SDK-native adapter and persistent robomimic rollout worker | Pinned robomimic/robosuite/MuJoCo environment and the frozen per-task initial-state digests |
+| SimplerEnv | SDK-native adapter and persistent SAPIEN/ManiSkill2_real2sim worker, one fresh environment per episode as upstream | Pinned SimplerEnv and ManiSkill2_real2sim (with their scene and overlay assets), SAPIEN 2.2.2, and the frozen matrix of the official RT-1 scripts |
 
-LIBERO and CALVIN convert native observations to the canonical feature names and send native 7-dimensional
-actions back to their simulators. CALVIN's task-D-to-task-D path runs the official 1,000 long-horizon
-sequences with static and gripper images, proprioception, and language. The suites and runtime paths of
-each benchmark are defined by its benchmark manifest.
+Each adapter converts the simulator's native observations to the canonical feature names and sends the
+Policy's actions back to the simulator in the benchmark's native action format. The suites and runtime paths
+of each benchmark are defined by its benchmark manifest.
 
 The exact contracts are in the protocol documents:
 
@@ -296,9 +366,17 @@ The exact contracts are in the protocol documents:
 - [RLBench](https://github.com/MINT-SJTU/RoboScope-Kit/blob/main/packages/roboscope-kit/RLBENCH_EVALUATION_PROTOCOL.md):
   the PerAct 18-task reproduction profile `peract_18`: licence gates, pinned stack, test-episode replay,
   cameras and key-frame actions, termination, aggregation, and the native comparison.
+- [RoboCasa365](https://github.com/MINT-SJTU/RoboScope-Kit/blob/main/packages/roboscope-kit/docs/robocasa365-protocol.md):
+  the official multi-task matrix uses 50 tasks in pretrain scenes and 50 rollouts per task.
+  `robocasa365` is isolated from GR1 `robocasa/tabletop`; Quick Tests are smoke subsets.
 - [robomimic](https://github.com/MINT-SJTU/RoboScope-Kit/blob/main/packages/roboscope-kit/ROBOMIMIC_EVALUATION_PROTOCOL.md):
   the `ph_low_dim` suite, supported and unsupported task/dataset/observation combinations, version and
   license gates, seeded initial states, upstream rollout semantics, the native comparison, and the baseline.
+  Its [throughput notes](https://github.com/MINT-SJTU/RoboScope-Kit/blob/main/benchmarks/robomimic/THROUGHPUT.md) record the matched fixed-K/G comparison, the compiled-model cache and native throughput.
+- [SimplerEnv](https://github.com/MINT-SJTU/RoboScope-Kit/blob/main/packages/roboscope-kit/SIMPLER_ENV_EVALUATION_PROTOCOL.md):
+  the Google Robot visual-matching and variant-aggregation suites and the WidowX visual-matching suite, kept
+  separate; the frozen pose sweeps, episode loop, termination, aggregation, the native comparison, and the
+  baseline.
 - [RoboDojo](https://github.com/MINT-SJTU/RoboScope-Kit/blob/main/benchmarks/robodojo/README.md):
   environment build, suites, observation and action layouts, step observation updates, and experimental
   runtime switches.
@@ -313,6 +391,22 @@ checkout. Pass the new installation's manifest to the evaluation command.
 
 Integration, autotune, and throughput measurements are in the
 [RoboScope Kit technical report](https://arxiv.org/abs/2611.03850).
+
+## Evaluation modes (`--eval-mode`)
+
+`--eval-mode` chooses between two consistency modes:
+
+- `strict` (default): protocol-faithful evaluation. Optimizations that can introduce small numeric or
+  per-episode differences remain off even if a Policy supports them.
+- `fast` (opt-in): allows throughput optimizations declared by the Policy or benchmark (for example,
+  cross-episode dynamic batching) that may introduce small numeric or per-episode differences from
+  strict runs. If the Policy declares no fast-mode optimizations, the run logs a notice and executes
+  with standard strict behavior.
+
+The selected mode is passed to `Policy.load()` via `SessionContext.eval_mode`, negotiated into
+`PolicyExecutionContract` so every replica agrees, recorded at the top level of `result.json`
+(`eval_mode` and `active_fast_optimizations`), and isolated in both the run cache and cross-instance
+shard merging.
 
 ## CUDA MPS (opt-in)
 
@@ -332,6 +426,15 @@ concurrently instead of taking turns. It is off by default. With it, the runtime
 The GPU must be in Default or Exclusive-Process compute mode, and the host must provide
 `nvidia-cuda-mps-control`. Replicas pick their GPU by ordinal within the daemon's devices, so a Policy must
 not change `CUDA_VISIBLE_DEVICES`.
+
+## RoboTwin central rendering (opt-in)
+
+With `"render_mode": "central"` in the RoboTwin manifest's `defaults`, RoboTwin evaluators simulate on the CPU
+and two render services per GPU (`render_services_per_gpu`) ray-trace their observations, instead of every
+evaluator holding its own renderer on the GPU. The saved GPU memory fits more Workers and replicas; on one
+RTX 4090 with CUDA MPS, 500 `demo_clean` episodes ran 1.44× faster by evaluation time than native rendering
+with every outcome and terminal step unchanged. It supports `demo_clean` with qpos actions and videos off. See
+[RoboTwin central rendering](https://github.com/MINT-SJTU/RoboScope-Kit/blob/main/benchmarks/robotwin/CENTRAL_RENDER.md).
 
 ## Cross-instance sharding (Beta)
 
@@ -373,8 +476,8 @@ The merge also reserves its output directory and refuses existing artifacts, inc
 Use a new directory for each completed merge.
 
 This merge rebuilds the workload from the benchmark manifest, so it needs the same manifest and benchmark
-runtime assets (including RoboTwin's seed cache). MetaWorld runs and merges must use the same
-`--evaluation-config` file.
+runtime assets (including RoboTwin's seed cache). For MetaWorld, the merge reads the camera configuration
+each shard recorded in its `evaluation-config.json` and requires every shard to match.
 
 The merged `result.json` contains only counts (successes, episodes, steps) plus each shard's provenance and
 `result.json` SHA-256. Rates such as `steps_per_s` or `elapsed_s` are never combined across instances; report
@@ -396,16 +499,22 @@ metrics are undefined on a subset; the merge derives the metrics only after conf
 reduction trusts the reported counts and cannot prove that each record is unique; use the record-tree merge
 when you need that guarantee.
 
+ManiSkill keeps return-scored profiles outside the success-rate denominator and merges each
+profile's return sum and sample count into a weighted mean. Its shards also bind checkpoint
+and Policy content identities; see the [ManiSkill scoring and shard protocol](https://github.com/MINT-SJTU/RoboScope-Kit/blob/main/packages/roboscope-kit/MANISKILL_EVALUATION_PROTOCOL.md#scoring-and-coverage).
+
 ## Python support
 
 Supported versions follow the [CPython release lifecycle](https://devguide.python.org/versions/): every
 released version in its bugfix or security phase. Today that is Python 3.11–3.15. Python 3.8–3.10 are not
 supported, and loading the package source through `PYTHONPATH` does not make them supported.
 
-Model frameworks and simulators keep their own pinned interpreters and dependencies; installing
-`roboscope-kit` does not install or upgrade them. Simulator environments still pinned to Python 3.8
-(CALVIN, RoboTwin) or 3.10 (LIBERO, LIBERO-Plus) must be upgraded and validated separately before they can
-use this package; the LIBERO-Pro environment is CPython 3.11.18.
+Install `roboscope-kit` and run the benchmark CLI and your Policy in a supported Python. Simulators keep
+their own pinned interpreters and dependencies, which `benchmarks/<benchmark>/build-runtime.sh` builds;
+installing `roboscope-kit` does not install or upgrade them. Benchmarks with a pinned simulator interpreter
+older than Python 3.11—RoboTwin (Python 3.8) and LIBERO, LIBERO-Plus and RoboCasa GR-1 Tabletop
+(Python 3.10)—are evaluated the same way: the runtime starts their simulator workers in that interpreter and
+loads the Kit's worker modules from its own source tree.
 
 The supported list is declared in `pyproject.toml` under `tool.roboscope.python-support`. On every change,
 CI builds one wheel and sdist, installs both on each listed version, imports every module without loading
@@ -441,6 +550,27 @@ again. To retry a failed upload, run the `SDK compatibility` workflow manually o
 Earlier source releases had a `libero` extra that only installed `imageio[ffmpeg]` and never a runnable
 LIBERO simulator, so it was removed. If you use `imageio` directly, declare `imageio[ffmpeg]>=2.34,<3.0` in
 your own dependencies.
+
+## ManiSkill (preview)
+
+The `maniskill` adapter runs ManiSkill task, robot, observation, and controller profiles in GPU-vectorized
+Workers through the standard `Policy` lifecycle. Each profile reports its native metric, success or episode
+return, and merged shard results keep that distinction.
+
+The pinned inventory declares 55 tasks. ManiSkill is not yet listed under supported benchmarks because some
+tasks still need a task-trained model and a comparison with upstream evaluation; the
+[validation status](https://github.com/MINT-SJTU/RoboScope-Kit/blob/main/benchmarks/maniskill/VALIDATION.md)
+shows which tasks are validated. The ready-made checkpoint catalog covers eleven tasks with official PPO
+checkpoints, two G1 tasks with the task authors' PPO checkpoints, and eight tasks with NEWT (the actor prior,
+without the original MPC planner). A visual Octo example covers the Bridge digital-twin tasks.
+
+Build with `benchmarks/maniskill/build-runtime.sh <install-dir>` and choose asset suites with
+`MANISKILL_ASSET_SUITES`. See the
+[build guide](https://github.com/MINT-SJTU/RoboScope-Kit/blob/main/benchmarks/maniskill/README.md),
+[protocol](https://github.com/MINT-SJTU/RoboScope-Kit/blob/main/packages/roboscope-kit/MANISKILL_EVALUATION_PROTOCOL.md),
+[task inventory](https://github.com/MINT-SJTU/RoboScope-Kit/blob/main/benchmarks/maniskill/TASK_INVENTORY.md),
+[PPO example](https://github.com/MINT-SJTU/RoboScope-Kit/blob/main/examples/maniskill/README.md), and
+[Octo example](https://github.com/MINT-SJTU/RoboScope-Kit/blob/main/examples/maniskill/OCTO.md).
 
 ## License
 
