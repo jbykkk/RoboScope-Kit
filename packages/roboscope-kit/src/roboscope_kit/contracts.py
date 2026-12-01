@@ -90,7 +90,7 @@ class ActionSpec:
             description=str(value["description"]),
             dimension=int(dimension) if dimension is not None else None,
             dtype=str(value.get("dtype", "float32")),
-            additional_dtypes=tuple(str(dtype) for dtype in value.get("additional_dtypes", ())),
+            additional_dtypes=tuple(str(dtype) for dtype in (value.get("additional_dtypes") or ())),
         )
 
     def to_dict(self) -> dict[str, Any]:

@@ -11,7 +11,6 @@ or LIBERO-Pro.
 | `openvla_policy.py` | Loads a suite-specific checkpoint and implements image preprocessing, inference and action conversion |
 | `build-policy-env.sh` | Builds the pinned Policy and benchmark CLI environment, separately from the simulator |
 | `requirements.in` / `requirements.lock` | Inference dependencies and their hash-locked versions |
-| `roboscope-policy.json` | Policy process configuration template |
 | `run_native.py` | Runs the pinned official evaluator and exports per-episode results |
 | `compare_native.py` | Checks case coverage and compares Kit/Native outcomes and steps |
 
@@ -29,7 +28,7 @@ revision `c8f03f48af692657d3060c19588038c7220e9af9`:
   and the upstream gripper binarization/sign conversion.
 - Each call produces one 7-dimensional action. The Policy returns it as float64
   in Kit's `libero.delta-eef-v1` representation, matching Native's executed action precision.
-  Both the CLI and Policy environments need roboscope-kit 0.8.0b90 or later.
+  Both the CLI and Policy environments need roboscope-kit 0.8.0b91 or later.
 - The model keeps no recurrent state between requests or episodes. Episode IDs
   track lifecycle bookkeeping when a replica serves multiple Workers.
 
@@ -46,23 +45,23 @@ from the repository root.
 1. Build the Policy environment and the standard LIBERO simulator into separate directories:
 
    ```bash
-   bash examples/openvla/build-policy-env.sh /sim/openvla-policy
-   KIT_PYTHON=/sim/openvla-policy/env/bin/python \
-     bash benchmarks/libero/build-runtime.sh /sim/libero
+   bash examples/openvla/build-policy-env.sh ./runtimes/openvla-policy
+   KIT_PYTHON=./runtimes/openvla-policy/env/bin/python \
+     bash benchmarks/libero/build-runtime.sh ./runtimes/libero
    ```
 
-   The benchmark CLI and Policy use `/sim/openvla-policy/env`; the benchmark
-   manifest launches simulator Workers in `/sim/libero/env`. The Policy builder
+   The benchmark CLI and Policy use `./runtimes/openvla-policy/env`; the benchmark
+   manifest launches simulator Workers in `./runtimes/libero/env`. The Policy builder
    pins its inference dependencies; the standard LIBERO builder owns simulator pins.
 
 2. Download the checkpoint matching the suite. Use `hf` from a separate tooling
    environment, keeping the pinned inference environment unchanged:
 
    ```bash
-   export HF_HOME=/models/openvla-hf-cache
+   export HF_HOME="$PWD/models/openvla-hf-cache"
    hf download openvla/openvla-7b-finetuned-libero-spatial \
      --revision 962318cec55ac10993ff0f5f43eda9a270b4c873 \
-     --local-dir /models/openvla/spatial
+     --local-dir ./models/openvla/spatial
 
    # Cache the pinned model implementation; base-model weights are not needed.
    hf download openvla/openvla-7b \
@@ -73,26 +72,22 @@ from the repository root.
    evaluation. The Policy loads local files only. Retain the checkpoint's weights,
    tokenizer, processor configuration and `dataset_statistics.json`.
 
-3. Copy [`roboscope-policy.json`](roboscope-policy.json) and replace its absolute
-   paths with the Policy environment's Python, this checkout's `openvla_policy.py`
-   and the example directory for `cwd`.
-
-4. Run a quick evaluation in a new output directory:
+3. Run a quick evaluation in a new output directory. The Policy runs with the Policy environment's Python,
+   which also runs `roboscope` here:
 
    ```bash
    export OPENVLA_SEED=7
-   /sim/openvla-policy/env/bin/python -m roboscope_kit.runtime.benchmark \
-     --benchmark libero --suite libero_spatial \
-     --checkpoint-source /models/openvla/spatial \
-     --benchmark-manifest /sim/libero/benchmark-manifest.json \
-     --policy-config /absolute/roboscope-policy.json \
-     --quick-test --output-dir /runs/openvla-spatial-quick
+   ./runtimes/openvla-policy/env/bin/python -m roboscope_kit eval libero libero_spatial \
+     --checkpoint ./models/openvla/spatial \
+     --runtime ./runtimes/libero \
+     --policy examples/openvla/openvla_policy.py \
+     --quick-test --output-dir ./runs/openvla-spatial-quick
    ```
 
    Drop `--quick-test` for the default ten-task × 50-state evaluation (500 episodes).
    For a 50-episode block using states 0–4, replace it with `--episodes 5`.
    Add `--concurrency 2 --replicas 2` for fixed two-Worker/two-replica execution;
-   omit both flags to use SDK Autotune. To change suites, change both `--suite`
+   omit both flags to use SDK Autotune. To change suites, change both the suite
    and the matching checkpoint path. Use a new output directory for each run.
 
 ## Checkpoints
@@ -118,14 +113,14 @@ checkpoint as Kit and a new output directory:
 ```bash
 /path/to/native/env/bin/python examples/openvla/run_native.py \
   --openvla-root /path/to/openvla \
-  --checkpoint /models/openvla/spatial --suite libero_spatial \
+  --checkpoint ./models/openvla/spatial --suite libero_spatial \
   --episodes-per-task 5 --seed 7 --env-seed 7 \
-  --output /runs/openvla-spatial-native
+  --output ./runs/openvla-spatial-native
 
 python examples/openvla/compare_native.py \
-  --kit-run /runs/openvla-spatial-kit \
-  --native /runs/openvla-spatial-native \
-  --output /runs/openvla-spatial-comparison.json
+  --kit-run ./runs/openvla-spatial-kit \
+  --native ./runs/openvla-spatial-native \
+  --output ./runs/openvla-spatial-comparison.json
 ```
 
 Generate the Kit input using the evaluation command above with `--episodes 5`
@@ -153,7 +148,9 @@ Outputs stay in the selected run directories and are not repository fixtures.
 
 ## Evaluation
 
-The current Policy returns `float64` actions with `roboscope-kit 0.8.0b90` or later,
+### Float64 action-precision validation (K/g=1/1)
+
+The current Policy returns `float64` actions with `roboscope-kit 0.8.0b91` or later,
 matching Native's executed precision. The November 26, 2026 comparison used an
 RTX 4090, K/g=1/1, seed 7, and all ten tasks × states 0–4 per suite (50 episodes,
 partial initial-state coverage).
@@ -177,11 +174,32 @@ Policy to float64 yields 37/50 and reduces disagreements with Native from five
 to four. Fixed-sequence checks also confirm that the SDK preserves action bytes
 and reproduces direct simulator states for both precisions.
 
-See the [float64 validation](EXPERIMENT_REPORT.md#7-float64-action-preservation-issue-188)
+At matching K/g=1/1, the historical float32 Kit scored 150/200 versus 145/200 for
+the new float64 Kit, a 2.5-percentage-point difference. The SDK revisions differ,
+so this is an aggregate comparison, not proof that precision has no effect. See
+the [float64 validation](EXPERIMENT_REPORT.md#7-float64-action-preservation-issue-188)
 for controls, all remaining disagreements and simulator-version/reset-history
-limitations. At matching K/g=1/1, the historical float32 Kit scored 150/200 versus
-145/200 for the new float64 Kit, a 2.5-percentage-point difference. The SDK revisions
-differ, so this is an aggregate comparison, not proof that precision has no effect.
-The earlier float32 K/g=2/2 performance measurements and configuration
-study remain in [sections 1–6](EXPERIMENT_REPORT.md#1-evaluation-scope-and-settings);
-they are not performance validation of the current float64 Policy.
+limitations.
+
+### Throughput and configuration benchmark (historical float32, K/g=2/2)
+
+Completed performance measurements below used Kit `da280f0` (`0.8.0b58`, float32
+actions) on an RTX 4090 at K/g=2/2 and the earlier serial Native reference with
+upstream OpenVLA `c8f03f4`; each suite covers ten tasks × states 0–4. Times
+exclude loading and tuning. These measurements were not rerun after the float64
+change and remain the baseline for Kit's concurrency speedup.
+
+| Suite | Native success | Kit 2/2 success | Native eval (min) | Kit eval (min) |
+| --- | ---: | ---: | ---: | ---: |
+| Spatial | 43/50 | 40/50 | 22.96 | 19.22 |
+| Object | 42/50 | 43/50 | 28.66 | 24.19 |
+| Goal | 33/50 | 38/50 | 29.11 | 22.66 |
+| Long | 28/50 | 30/50 | 64.20 | 57.62 |
+| Total | 146/200 | 151/200 | 144.93 | 123.68 |
+
+The configuration study retains 2/2: 22.71% higher throughput than 1/1, with
+similar success totals across configurations. Autotune selects 2/2 for all four
+suites.
+
+The [experiment report](EXPERIMENT_REPORT.md) documents evaluation coverage,
+Native comparisons, performance measurements and diagnostic limitations.

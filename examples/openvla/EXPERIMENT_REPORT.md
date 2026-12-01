@@ -2,7 +2,7 @@
 
 Updated: 2026-11-26.
 
-The current OpenVLA Policy returns **float64** actions with Kit **`0.8.0b90`** or later,
+The current OpenVLA Policy returns **float64** actions with Kit **`0.8.0b91`** or later,
 matching Native's executed action precision. Sections 1–6 describe earlier experiments
 that used float32 Kit actions; their results and precision differences remain historical
 evidence and must not be relabeled as measurements of the float64 Policy.
@@ -397,7 +397,7 @@ matching Native's executed precision. The reference SDK is `0.8.0b83` at
 `05d335f7e3f4b02d71f49035438be7c48fbca2e9`; the patched experiment snapshot
 was locally labeled `0.8.0b84`. This is an unreleased experimental build, not
 the subsequently published upstream `0.8.0b84` release. The PR now targets
-`0.8.0b90` on upstream `f8f6fb1`; measured results retain their original source
+`0.8.0b91` on upstream `7410f04`; measured results retain their original source
 and wheel hashes. They have not been relabeled as a GPU rerun of the PR head.
 The four modified Python implementation files are identical between the
 experiment snapshot and the PR branch. Upstream's later changes to the two
@@ -566,10 +566,3 @@ this aggregate comparison. No four-suite
 float32/float64 pairwise disagreement count or significance test is inferred
 from aggregate scores. A precision-only comparison on Spatial, Object and Long
 would require float32 controls on the same patched SDK and frozen conditions.
-
-### Evidence location
-
-The source snapshots, wheel hashes, commands, per-episode records, comparisons
-and final aggregate are retained at
-`/root/autodl-tmp/issue188-float64-20261126/`, with the three added suites under
-`additional-suites/` and the audited aggregate in `final-summary.json`.

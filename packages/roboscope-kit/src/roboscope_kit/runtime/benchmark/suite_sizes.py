@@ -33,6 +33,8 @@ class SuiteSize:
 
 
 SUITE_SIZES: dict[tuple[str, str], SuiteSize] = {
+    ("roboinf", "test"): SuiteSize(tasks=8, episodes_per_task=None, fixed_total_records=861),
+    ("roboinf", "test_random"): SuiteSize(tasks=8, episodes_per_task=None, fixed_total_records=861),
     ("libero", "libero_spatial"): SuiteSize(tasks=10, episodes_per_task=50),
     ("libero", "libero_object"): SuiteSize(tasks=10, episodes_per_task=50),
     ("libero", "libero_goal"): SuiteSize(tasks=10, episodes_per_task=50),
@@ -87,6 +89,7 @@ SUITE_SIZES: dict[tuple[str, str], SuiteSize] = {
     ("simpler_env", "widowx_visual_matching"): SuiteSize(
         tasks=4, episodes_per_task=None, fixed_total_records=96
     ),
+    ("toy", "reach"): SuiteSize(tasks=3, episodes_per_task=10),
     ("robodojo", "arx_x5"): SuiteSize(tasks=42, episodes_per_task=None, fixed_total_records=1800),
     ("robodojo", "arx_x5_randomized"): SuiteSize(tasks=12, episodes_per_task=None, fixed_total_records=300),
 }

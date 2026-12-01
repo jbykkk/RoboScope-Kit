@@ -11,6 +11,10 @@ from .factories import BenchmarkFactory
 
 
 def benchmark_factory(name: BenchmarkName) -> BenchmarkFactory:
+    if name is BenchmarkName.ROBOINF:
+        from roboscope_kit.runtime.benchmarks.roboinf.factory import Factory
+
+        return Factory()
     if name is BenchmarkName.MANISKILL:
         from roboscope_kit.runtime.benchmarks.maniskill import ManiSkillBenchmarkFactory
 
@@ -63,6 +67,10 @@ def benchmark_factory(name: BenchmarkName) -> BenchmarkFactory:
         from roboscope_kit.runtime.benchmarks.simpler_env import SimplerEnvBenchmarkFactory
 
         return SimplerEnvBenchmarkFactory()
+    if name is BenchmarkName.TOY:
+        from roboscope_kit.runtime.benchmarks.toy import ToyBenchmarkFactory
+
+        return ToyBenchmarkFactory()
     raise ValueError(f"unsupported benchmark: {name.value}")
 
 
